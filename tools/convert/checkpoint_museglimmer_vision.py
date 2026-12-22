@@ -23,9 +23,9 @@ import math
 import numpy as np
 
 import model_sections as S
+from checkpoint_matrices import blocks_split, mxfp8
 
 ARCH = "museglimmer"
-MXFP8 = 46
 VIS = "model.vision_tower."
 GLOBALS = {   # pack name -> release name, BF16 as stored
     "v.patch_embd": VIS + "patch_embedder.patch_embedding.weight",
@@ -43,7 +43,6 @@ LAYER_BF16 = {   # pack suffix -> release suffix under layers.L.
     "attn_out.bias": "attn.proj.bias", "ffn_up.bias": "mlp.fc1.bias", "ffn_down.bias": "mlp.fc2.bias",
 }
 QKV = ("attn.q_proj", "attn.k_proj", "attn.v_proj")
-ROW_CHUNK = 1024
 
 
 def present(ck) -> bool:
@@ -100,18 +99,6 @@ class VisionGeometry:
                 raise S.ConvertError(f"quantization_config: {P}mlp.fc1 is not W4A16_NVFP4")
 
 
-def mxfp8_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """E4M3 codes [rows][K] and UE8M0 scales [rows][K/32] -> type 46 rows: per 128 values the 4 scales, then the codes."""
-    rows, K = codes.shape
-    return np.concatenate([scales.reshape(rows, K // 128, 4), codes.reshape(rows, K // 128, 128)], axis=2).reshape(-1)
-
-
-def blocks_split(b: np.ndarray, rows: int, K: int) -> tuple[np.ndarray, np.ndarray]:
-    """mxfp8_blocks undone: type 46 bytes -> codes [rows][K], scales [rows][K/32]."""
-    t = b.reshape(rows, K // 128, 132)
-    return np.ascontiguousarray(t[:, :, 4:]).reshape(rows, K), np.ascontiguousarray(t[:, :, :4]).reshape(rows, K // 32)
-
-
 def add(plan, ck) -> None:
     """The tower's tensors appended to `plan` (checkpoint_museglimmer.Plan), after the text model's, from the release
     `ck`: the plan's own, or the one an 8-bit pack names with --vision-from."""
@@ -150,32 +137,6 @@ def stacked_bf16(plan, ck, name, srcs, n):
     for s in srcs:
         ck.need(s, "BF16", [n])
     plan.add(name, "BF16", [n * len(srcs)], lambda: b"".join(ck.raw(s) for s in srcs), "bf16_stacked", srcs)
-
-
-def mxfp8(plan, ck, name, bases, K, rows):
-    """MXFP8 matrices `bases` (`<base>.weight` F8_E4M3 [r][K], `.weight_scale_inv` U8 [r][K/32]) stacked by rows into
-    one type 46 matrix."""
-    for b, r in zip(bases, rows):
-        ck.need(b + ".weight", "F8_E4M3", [r, K])
-        ck.need(b + ".weight_scale_inv", "U8", [r, K // 32])
-
-    def chunks():
-        for b, r in zip(bases, rows):
-            for r0 in range(0, r, ROW_CHUNK):
-                n = min(ROW_CHUNK, r - r0)
-                c = ck.raw_rows(b + ".weight", r0, n, K)
-                s = ck.raw_rows(b + ".weight_scale_inv", r0, n, K // 32)
-                if ((c & 0x7F) == 0x7F).any() or (s == 0xFF).any():
-                    raise S.ConvertError(f"{b}: a NaN E4M3 code or UE8M0 scale")
-                yield mxfp8_blocks(c, s).tobytes()
-    plan.add(name + ".weight", "MXFP8", [K, sum(rows)], chunks, "mxfp8_blocks",
-             [b + s for b in bases for s in (".weight", ".weight_scale_inv")])
-
-
-def type_bytes(type_name, ne):
-    if type_name == "MXFP8":
-        return ne[1] * ne[0] // 128 * 132
-    return None
 
 
 def video_ratio(from_config, vid: dict) -> int:
