@@ -46,6 +46,11 @@ int main(int argc, char** argv) {
                   "a model left out is refused with the option that adds it");
         }
     };
+#ifdef BASALT_MODEL_DORY2
+    expect("dory2", true);
+#else
+    expect("dory2", false);
+#endif
 #ifdef BASALT_MODEL_QWEN4EXP
     expect("qwen4exp", true);
 #else
@@ -226,6 +231,24 @@ int main(int argc, char** argv) {
         check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
               "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
     }
+    if (const model::ModelAdapter* d = model::find_adapter("dory2")) {
+        namespace gr = program::grammar;
+        const auto saved = gr::tool_form();
+        gr::set_tool_form(d->tool_form());
+        std::string err;
+        const auto g = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        const char* call = "<tool_call>\n<function=lookup>\n<parameter=id>\n4\n</parameter>\n</function>\n</tool_call>\n";
+        bool one = false, two = false;
+        if (g) {
+            gr::GrammarState s(g);
+            one = s.accept(call) && s.accepting();
+            two = s.accept(call) && s.accepting();
+        }
+        check(one && two, "dory2: each call including its trailing newline can end the assistant turn");
+        gr::set_tool_form(saved);
+    }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
         const gr::ToolForm saved = gr::tool_form();
@@ -251,6 +274,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> experimental;
     };
     const std::vector<KvExpect> kv_expect = {
+        {"dory2", {"fp16"}, {}},
         {"qwen4exp", {"fp16", "int8", "nvfp4", "k8v4", "k8v5"}, {"k8v5"}},
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
@@ -324,6 +348,7 @@ int main(int argc, char** argv) {
         }
         // the docs' names for the models, and the adapter each one is
         const std::map<std::string, std::string> doc_arch = {
+            {"Dory2.0 4B", "dory2"},
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
             {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}, {"Muse Glimmer 1.5", "museglimmer"}};

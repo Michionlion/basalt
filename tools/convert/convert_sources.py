@@ -27,6 +27,14 @@ from convert_job import (Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_mat
 QWEN = A.for_architecture("qwen4exp")
 
 
+def checkpoint_model_type(d: Path) -> str | None:
+    """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
+    cfg = d / "config.json"
+    if not cfg.is_file():
+        return None
+    return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+
+
 def model_license(kv: dict) -> dict:
     """Flash-Next's license, with its full text (the license requires it in every copy)."""
     return QWEN.license(kv)

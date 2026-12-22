@@ -32,6 +32,9 @@ constexpr PreTok kJoyai = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
 constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
+constexpr PreTok kSingleDigits = [](const char* text, size_t size, std::vector<size_t>& ends) {
+    basalt::program::tokenizer::pretok_cased(text, size, ends, {false, false, true});
+};
 }  // namespace
 
 namespace {
@@ -225,6 +228,8 @@ void cased_digits() {
     CHECK((ends == std::vector<size_t>{1, 5, 8, 9, 11, 14}));
     pretok_cased(text.data(), text.size(), ends, {true, false});
     CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
+    kSingleDigits(text.data(), text.size(), ends);
+    CHECK((ends == std::vector<size_t>{1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}));
 }
 
 void sentencepiece() {
@@ -582,6 +587,7 @@ int parity(const std::string& dir, const std::string& golden) {
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"dory2\"") != std::string::npos      ? kSingleDigits
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
@@ -589,6 +595,7 @@ int parity(const std::string& dir, const std::string& golden) {
     }
     t.set_pretokenize(pre);
     t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
+                        || pre == kSingleDigits
                         || cfg.find("\"pre\": \"glm4\"") != std::string::npos
                         || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {

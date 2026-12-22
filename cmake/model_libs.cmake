@@ -322,6 +322,10 @@ if(BASALT_MODEL_MISTRAL5)
   include(src/models/mistral5/mistral5.cmake)
 endif()
 
+if(BASALT_MODEL_DORY2)
+  include(src/models/dory2/dory2.cmake)
+endif()
+
 if(BASALT_MODEL_MUSEGLIMMER)
   include(src/models/museglimmer/museglimmer.cmake)
 endif()
