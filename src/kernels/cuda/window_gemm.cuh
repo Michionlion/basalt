@@ -69,9 +69,11 @@ __device__ __forceinline__ const WMap* maps_of(const TmArgs& p) { return p.wmap;
 template <int F, int RS, int NM, int CH, int ST>
 struct Cfg {
     static constexpr int kThreads = 32 * NM * RS / 16;   // with one 16-row tile per warp
-    static constexpr int CB = F == (int) Format::Q8 ? CH : F == (int) Format::Bf16 ? 2 * CH : CH / 2;   // weight bytes per row per chunk
+    static constexpr bool kByte = F == (int) Format::Q8 || F == (int) Format::Mxfp8;
+    static constexpr int CB = kByte ? CH : F == (int) Format::Bf16 ? 2 * CH : CH / 2;   // weight bytes per row per chunk
     static constexpr int P = CB / 16;                                        // 16-byte pieces per row per chunk
-    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4 : F == (int) Format::Q8 ? RS * (CH / 16) : 0;   // scale bytes per matrix per chunk
+    static constexpr int kScaleDiv = F == (int) Format::Mxfp8 ? 32 : 16;
+    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4 : kByte ? RS * (CH / kScaleDiv) : 0;
     static constexpr int MB = RS * CB + SB;                                  // bytes per matrix per stage
     static constexpr int kStage = NM * MB;
     static constexpr int kSmem = ST * kStage;
@@ -82,7 +84,7 @@ struct Cfg {
 
 // the piece a row's 16-byte piece q lands on in shared memory (bank spread for the reads below)
 template <int F, int P> __device__ __forceinline__ int swz(int r) {
-    if constexpr (F == (int) Format::Q8) return P >= 8 ? (r & 1) << 2 : 0;
+    if constexpr (F == (int) Format::Q8 || F == (int) Format::Mxfp8) return P >= 8 ? (r & 1) << 2 : 0;
     else if constexpr (F == (int) Format::Bf16) return P >= 16 ? (r & 1) << 3 : 0;
     else if constexpr (P >= 8) return (r & 3) << 1;
     else if constexpr (P == 4) return ((r >> 1) & 1) << 1;
@@ -167,7 +169,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     const Args& a = arg_of(p);
     const WMap* const wmap = maps_of(p);
     using C = Cfg<F, RS, NM, CH, ST>;
-    constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
+    constexpr bool kBf16 = F == (int) Format::Bf16, kMx = F == (int) Format::Mxfp8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
     constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
@@ -194,7 +196,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
     const int ks = a.ks, groups = a.groups, items = a.tiles * ks * groups, G = gridDim.x;
-    const int64_t row_bytes = kQ8 ? a.K : kBf16 ? 2 * a.K : a.K / 2;
+    const int64_t row_bytes = C::kByte ? a.K : kBf16 ? 2 * a.K : a.K / 2;
 
     // a work item is (row tile, K slice); a block takes items blockIdx.x, + G, ... and streams their chunks as one
     // sequence through the stages
@@ -248,11 +250,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     const int64_t row = min(row0 + r, rows - 1);   // rows past the last read the last (not written)
                     cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
                 }
-                if constexpr (kQ8) {   // each row's CH / 32 fp16 scales of the chunk
+                if constexpr (C::kByte) {
+                    constexpr int bytes = CH / C::kScaleDiv;
                     const uint8_t* S = a.sp[mat];
                     for (int r = threadIdx.x; r < RS; r += kThreads) {
                         const int64_t row = min(row0 + r, rows - 1);
-                        cp_async<CH / 16>(sm + RS * C::CB + r * (CH / 16), S + row * (a.K / 16) + kc * (CH / 16));
+                        cp_async<bytes>(sm + RS * C::CB + r * bytes, S + row * (a.K / C::kScaleDiv) + kc * bytes);
                     }
                 }
                 if constexpr (F == (int) Format::Nvfp4) {
@@ -396,22 +399,32 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             a2[s] = w0[2 * s + 1];
                             a3[s] = w1[2 * s + 1];
                         }
-                    } else if constexpr (kQ8) {   // values 16c .. 16c + 15: half of 32-value block 2b + c / 2
+                    } else if constexpr (C::kByte) {   // values 16c .. 16c + 15: half of 32-value block 2b + c / 2
                         const int pc = 4 * b + c;
                         const uint4 w0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
                         const uint4 w1 = *(const uint4*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4));
-                        const __half* ss = (const __half*) (sm + RS * C::CB);
                         const int jb = 2 * b + (c >> 1);
-                        const unsigned short s0 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r0l * (CH / 32) + jb])));
-                        const unsigned short s1 = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(ss[r1l * (CH / 32) + jb])));
-                        const unsigned sc0 = s0 | ((unsigned) s0 << 16), sc1 = s1 | ((unsigned) s1 << 16);
+                        const auto scale = [&](int r) {
+                            const uint8_t* ss = sm + RS * C::CB;
+                            const int i = r * (CH / 32) + jb;
+                            unsigned h;
+                            if constexpr (kMx) {
+                                // UE8M0 and BF16 have the same exponent bias. Exponent zero means 2^-127.
+                                h = ss[i] ? (unsigned) ss[i] << 7 : 0x40u;
+                            } else {
+                                h = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(((const __half*) ss)[i])));
+                            }
+                            return h | (h << 16);
+                        };
+                        const auto pair = [](unsigned v) { return kMx ? e4m3x2_bf16x2(v) : s8x2_bf16(v); };
+                        const unsigned sc0 = scale(r0l), sc1 = scale(r1l);
                         const unsigned u0[4] = {w0.x, w0.y, w0.z, w0.w}, u1[4] = {w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
-                            a0[s] = bf16x2_mul(s8x2_bf16(u0[s]), sc0);
-                            a1[s] = bf16x2_mul(s8x2_bf16(u1[s]), sc1);
-                            a2[s] = bf16x2_mul(s8x2_bf16(u0[s] >> 16), sc0);
-                            a3[s] = bf16x2_mul(s8x2_bf16(u1[s] >> 16), sc1);
+                            a0[s] = bf16x2_mul(pair(u0[s]), sc0);
+                            a1[s] = bf16x2_mul(pair(u1[s]), sc1);
+                            a2[s] = bf16x2_mul(pair(u0[s] >> 16), sc0);
+                            a3[s] = bf16x2_mul(pair(u1[s] >> 16), sc1);
                         }
                     } else {
                         const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;

@@ -67,7 +67,7 @@ void parity(const Shape& sh) {
         for (size_t i = (size_t) T * sh.rows; i < yt.size(); ++i) diff += !std::isnan(yt[i]);   // rows past T untouched
         cudaFree(d_x2);
     }
-    std::printf("%-24s rows bitwise at T = 1..32: %s\n", sh.name, diff ? "DIFFER  FAIL" : "yes");
+    std::printf("%-24s rows bitwise at T = 1..%d: %s\n", sh.name, R, diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
     const std::vector<float> base((size_t) R * sh.rows, 0.5f);
     cudaMemcpy(d_y2, base.data(), base.size() * 4, cudaMemcpyHostToDevice);
@@ -618,7 +618,8 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
 void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu, bool random = false,
                 std::initializer_list<int> Ts = {1, 8, 16, 32, 48, 64}) {
     const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
-                      : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
+                      : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34
+                      : fmt == wg::Format::Mxfp8 ? (size_t) rows * K / 32 * 33 : np::bytes(rows, K);
     const size_t per = swiglu ? 2 * wb : wb;
     const int copies = (int) std::max<size_t>(2, (512u << 20) / per + 1);
     std::vector<uint8_t*> d_w((size_t) copies * (swiglu ? 2 : 1));
@@ -892,6 +893,7 @@ int main(int argc, char** argv) {
         bench_call("FP4 head 248320x5120", wg::Format::Nvfp4, 248320, 5120, false);
         bench_call("F8 head 248320x5120", wg::Format::F8, 248320, 5120, false);
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
+        bench_call("MXFP8 proj 3072x3072", wg::Format::Mxfp8, 3072, 3072, false);
         return 0;
     }
     for (const Shape& sh : kShapes) parity(sh);
@@ -906,6 +908,8 @@ int main(int argc, char** argv) {
     parity_packs();
     parity_multi(wg::Format::Nvfp4);
     parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
+    parity({wg::Format::Mxfp8, 96, 3072, "MXFP8 gate 96x3072"});
+    parity({wg::Format::Mxfp8, 3072, 3072, "MXFP8 proj 3072x3072"});
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
