@@ -271,6 +271,9 @@ private:
                  bool tree = false, int64_t remaining = 0);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
+    /// Layer l's cells are read through the VRAM staging: a host-VMM layer with cells in RAM.
+    bool staged(int l) const { return m_.layer_host_vmm(l) && !(!on_card_.empty() && on_card_[(size_t) l].whole); }
+    void note_on_card();   // session_state.cpp
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
@@ -323,6 +326,8 @@ private:
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
+    std::vector<OnCard> on_card_;            // [layer] what of a host-VMM layer is in lent VRAM (empty: nothing is ever lent)
+    uint64_t on_card_layout_ = 0;            // the PooledKv::layout the window graphs were captured over
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows

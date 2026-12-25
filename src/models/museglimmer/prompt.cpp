@@ -418,9 +418,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         kv_cap_ = alloc_b;
         return true;
     };
+    const auto on_card = [&](int k) { return on_card_ && (size_t) k < on_card_->size() ? (*on_card_)[(size_t) k] : OnCard{}; };
+    const auto in_host = [&](int k) { return m.layer_host_vmm(k) && !on_card(k).whole; };
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
-            if (m.layer_host_vmm(k)) return k;
+            if (in_host(k)) return k;
         return l1;
     };
     int prefetched_l = -1;
@@ -435,8 +437,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
         if (cudaEventRecord(kv_ready_, st) == cudaSuccess &&
             cudaStreamWaitEvent(kv_copy_, kv_ready_, 0) == cudaSuccess &&
-            cudaMemcpyAsync(kv_k_, gk.k, pfx_bytes, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
-            cudaMemcpyAsync(kv_v_, gk.v, pfx_bytes, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
+            copy_cells(kv_k_, gk.k, 0, pfx_bytes, on_card(gl).k, kv_copy_) && copy_cells(kv_v_, gk.v, 0, pfx_bytes, on_card(gl).v, kv_copy_) &&
             cudaEventRecord(kv_done_, kv_copy_) == cudaSuccess) {
             prefetched_l = gl;
         } else {
@@ -473,17 +474,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
+        const bool stage_host = in_host(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
             const int64_t cb = (int64_t) kv_cell_bytes(a.kv_type, s.n_kv, s.hd);
             const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
             const size_t tail_bytes = (size_t) rows * (size_t) cb;
             cudaStreamWaitEvent(st, kv_done_, 0);
-            cudaMemcpyAsync(kv_k_ + pfx_bytes, static_cast<const uint8_t*>(a.kv.k) + pfx_bytes, tail_bytes,
-                            cudaMemcpyDefault, st);
-            cudaMemcpyAsync(kv_v_ + pfx_bytes, static_cast<const uint8_t*>(a.kv.v) + pfx_bytes, tail_bytes,
-                            cudaMemcpyDefault, st);
+            copy_cells(kv_k_, a.kv.k, pfx_bytes, tail_bytes, on_card(l).k, st);
+            copy_cells(kv_v_, a.kv.v, pfx_bytes, tail_bytes, on_card(l).v, st);
             a.kv.k = kv_k_;
             a.kv.v = kv_v_;
             a.kv.cap = pos0 + rows;

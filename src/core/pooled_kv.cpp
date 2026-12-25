@@ -142,6 +142,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     for (size_t i = 0; i < arrays_.size(); ++i)
         if (!arrays_[i]->host_vmm())
             grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    if (grow > shared.pool.free() && grow - shared.pool.free() <= lent()) take_back(grow - shared.pool.free(), 0, shared, stream);
     if (!shared.pool.take(grow)) {
         refused = true;
         err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
@@ -150,25 +151,33 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     uint64_t got = 0;
     bool ok = true;
-    size_t done = 0;   // the caches this call grew whole
-    for (; done < arrays_.size(); ++done) {
-        const uint64_t before = arrays_[done]->backed();
-        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        if (!arrays_[done]->host_vmm()) got += arrays_[done]->backed() - before;
-        if (!ok) break;
+    const auto want = [&](size_t i, int64_t p) { return want_bytes(cell_[i], fixed_[i], p, arrays_[i]->capacity()); };
+    for (size_t i = 0; ok && i < arrays_.size(); ++i) {
+        ElasticArray& a = *arrays_[i];
+        if (a.host_vmm()) continue;
+        const uint64_t before = a.backed();
+        ok = a.ensure(want(i, positions), keep_free, err, stream, &shared.reservoir);
+        if (!ok && a.usable() && lent() > 0) {   // the card has less than the pool counts on: what is lent goes first
+            take_back(lent(), 0, shared, stream);
+            ok = a.ensure(want(i, positions), keep_free, err, stream, &shared.reservoir);
+        }
+        got += a.backed() - before;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
+    for (size_t i = 0; ok && i < arrays_.size(); ++i)   // the host-VMM caches last: they borrow what the others left
+        if (arrays_[i]->host_vmm()) ok = grow_lent(i, want(i, positions), shared, stream, keep_free, err);
     if (!ok) {
         // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
         // first back keeps nothing a trim would not reach)
         uint64_t undone = 0;
-        for (size_t i = 0; i < done; ++i) {
-            const uint64_t had = arrays_[i]->backed();
-            arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
-            if (!arrays_[i]->host_vmm()) undone += had - arrays_[i]->backed();
+        for (size_t i = 0; i < arrays_.size(); ++i) {
+            const uint64_t had = arrays_[i]->device_backed();
+            arrays_[i]->trim(want(i, backed_), &shared.reservoir);
+            undone += had - arrays_[i]->device_backed();
         }
         shared.pool.give(undone);
         if (backed_ == 0) shared.pool.give(extra);
+        if (lend_) ++layout_;
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
@@ -177,15 +186,77 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     return true;
 }
 
+// A host-VMM cache's growth: from VRAM while it has no host page and the pool room (the caches after it give theirs up for
+// it, so the cells in RAM are those of the fewest caches), then from host memory.
+bool PooledKv::grow_lent(size_t i, uint64_t want, SharedKvPool& shared, void* stream, uint64_t keep_free, std::string& err) {
+    ElasticArray& a = *arrays_[i];
+    const uint64_t n = a.growth(want);
+    if (n == 0) return a.ensure(want, keep_free, err, stream);
+    const bool whole = lend_ && a.device_backed() == a.backed();
+    if (whole) {
+        if (n > shared.pool.free()) take_back(n - shared.pool.free(), i + 1, shared, stream);
+        const uint64_t room = std::min(n, shared.pool.free() / a.granule() * a.granule());
+        if (room > 0 && shared.pool.take(room)) {
+            std::string why;   // a card without the memory after all: the cells go to host memory
+            const uint64_t before = a.device_backed();
+            (void) a.ensure_on_device(a.backed() + room, std::max(keep_free, lend_keep_), why, stream);
+            shared.pool.give(room - (a.device_backed() - before));
+        }
+    }
+    if (!a.ensure(want, keep_free, err, stream)) return false;
+    if (whole && a.device_backed() != a.backed()) ++layout_;
+    return true;
+}
+
+// At least `bytes` of what is lent to the caches from `from` on back to the pool, the last cache's last pages first. More
+// than was asked goes at once, so that a growing conversation does not stop for this at every page.
+void PooledKv::take_back(uint64_t bytes, size_t from, SharedKvPool& shared, void* stream) {
+    constexpr uint64_t kAtOnce = 64ull << 20;
+    uint64_t left = std::max(bytes, kAtOnce);
+    std::string err;
+    for (size_t i = arrays_.size(); left > 0 && i > from; --i) {
+        ElasticArray& a = *arrays_[i - 1];
+        const uint64_t had = a.host_vmm() ? a.device_backed() : 0;
+        if (had == 0) continue;
+        const bool ok = a.to_host(had > left ? (had - left) / a.granule() * a.granule() : 0, err, stream);
+        const uint64_t freed = had - a.device_backed();
+        shared.pool.give(freed);
+        left -= std::min(left, freed);
+        ++layout_;
+        if (!ok) {
+            basalt::log::warn("basalt kv", "lent VRAM could not be taken back (%s)", err.c_str());
+            return;
+        }
+    }
+}
+
+uint64_t PooledKv::lent() const {
+    uint64_t n = 0;
+    for (const auto& a : arrays_)
+        if (a->host_vmm()) n += a->device_backed();
+    return n;
+}
+
+uint64_t PooledKv::on_card(const void* base, bool& whole) const {
+    for (const auto& a : arrays_)
+        if (a->data() == base) {
+            whole = a->device_backed() == a->backed();
+            return a->device_backed();
+        }
+    whole = false;
+    return 0;
+}
+
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     if (arrays_.empty() || positions >= backed_) return;
     if (positions < 0) positions = 0;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
-        const uint64_t before = arrays_[i]->backed();
+        const uint64_t before = arrays_[i]->device_backed(), all = arrays_[i]->backed();
         arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
-        if (!arrays_[i]->host_vmm()) freed += before - arrays_[i]->backed();
+        freed += before - arrays_[i]->device_backed();
+        if (lend_ && arrays_[i]->host_vmm() && arrays_[i]->backed() != all) ++layout_;
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
     backed_ = positions;
@@ -199,8 +270,7 @@ uint64_t PooledKv::backing() const {
 
 uint64_t PooledKv::device_backing() const {
     uint64_t n = 0;
-    for (const auto& a : arrays_)
-        if (!a->host_vmm()) n += a->backed();
+    for (const auto& a : arrays_) n += a->device_backed();
     return n;
 }
 
@@ -208,14 +278,14 @@ uint64_t PooledKv::pool_held() const {
     if (backed_ <= 0) return 0;
     uint64_t n = unmapped_;
     for (const auto& a : arrays_)
-        if (!a->host_vmm()) n += a->reclaimable(0);
+        n += a->host_vmm() ? a->device_backed() : a->reclaimable(0);
     return n;
 }
 
 int PooledKv::fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const {
     if (arrays_.empty()) return -1;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    const KvCardNeed card{positions > backed_ ? growth(positions) : 0, shared.pool.free(), freed.pool_held()};
+    const KvCardNeed card{positions > backed_ ? growth(positions) : 0, shared.pool.free() + lent(), freed.pool_held()};
     return kv_pool_fits_after(&card, 1);
 }
 

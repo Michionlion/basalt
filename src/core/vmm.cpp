@@ -279,6 +279,19 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     return (unsigned long long) h;
 }
 
+bool set_host_access(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (!v.ok || va == nullptr || bytes == 0 || !host_prop(prop, g)) return false;
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device(), false, nullptr);
+    const CUresult r = v.set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, access.data(), access.size());
+    if (r == CUDA_SUCCESS) return true;
+    basalt::log::warn("basalt memory", "host VMM cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                      (unsigned long long) bytes);
+    return false;
+}
+
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
     if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;

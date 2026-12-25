@@ -763,6 +763,9 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                           (double) least_ / (double) kMiB, spilled < globals ? ", window rings and the other global layers" : " and window rings",
                           spilled, globals, (long long) ctx_, (double) hpb / 1024.0,
                           (double) (hpb * (uint64_t) ctx_) / (double) kGiB);
+        if (cards == 1 && sessions.size() == 1 && flags_.kv_host_vmm_auto && kv_floor_ == 0)
+            basalt::log::info("basalt museglimmer", "KV pool: a conversation short of the full context keeps the cells of those %d layers in "
+                              "VRAM too while the pool has room", spilled);
     } else {
         int64_t positions = INT64_MAX;   // the card that fills first
         for (int c = 0; c < cards; ++c)

@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -30,6 +31,22 @@ class MuseGlimmerModel;
 struct Geometry;
 struct DraftState;
 struct Mat;
+
+/// The bytes from the start of a host-VMM layer's `k` and `v` that are in VRAM the pool lent it (core::PooledKv::lend_vram);
+/// `whole`: every cell it has, so the layer is read in place like one in VRAM.
+struct OnCard {
+    uint64_t k = 0, v = 0;
+    bool whole = false;
+};
+/// Queues the copy of bytes [at, at + n) of a cache, of whose bytes the first `card` are in VRAM and the rest in host pages,
+/// to `dst`: a copy for each kind of memory, as none may cross the two.
+inline bool copy_cells(void* dst, const void* cache, size_t at, size_t n, uint64_t card, cudaStream_t st) {
+    const size_t k = at < card ? std::min(n, (size_t) card - at) : 0;
+    const uint8_t* src = static_cast<const uint8_t*>(cache) + at;
+    uint8_t* to = static_cast<uint8_t*>(dst);
+    return (k == 0 || cudaMemcpyAsync(to, src, k, cudaMemcpyDefault, st) == cudaSuccess) &&
+           (k == n || cudaMemcpyAsync(to + k, src + k, n - k, cudaMemcpyDefault, st) == cudaSuccess);
+}
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -87,6 +104,8 @@ public:
     void* stage_k() const { return base_ ? tmp_ : nullptr; }
     void* stage_v() const { return base_ ? mlp_ : nullptr; }
     size_t stage_bytes() const { return stage_bytes_; }
+    /// What is in VRAM of the host-VMM layers' cells (`on_card`, [layer], the session's; null: nothing).
+    void set_on_card(const std::vector<OnCard>* on_card) { on_card_ = on_card; }
     /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
     void free_kv_prefetch();
 
@@ -139,6 +158,7 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    const std::vector<OnCard>* on_card_ = nullptr;
     cudaStream_t kv_copy_ = nullptr;   // async raw host-VMM prefix prefetch during prefill
     cudaEvent_t kv_ready_ = nullptr, kv_done_ = nullptr;
     uint8_t *kv_k_ = nullptr, *kv_v_ = nullptr;

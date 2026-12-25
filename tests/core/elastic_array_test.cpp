@@ -10,6 +10,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -338,6 +339,45 @@ int main() {
         check(a.pool_held() == 0 && shared.pool.free() == 10 * gran, "a leaves pool");
         check(b.back(5, shared, nullptr, refused, err), "b backs after a leaves");
         b.trim(0, shared);
+    }
+    if (basalt::core::vmm::host_granularity() == gran) {   // PooledKv::lend_vram: a host-VMM cache's first cells in VRAM
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(40 * gran);
+        basalt::core::PooledKv pk;
+        const uint64_t cell = gran / 16;
+        void* const lent = pk.add(cell, 1024, err, true);
+        void* const last = pk.add(cell, 1024, err, true);
+        void* const dev = pk.add(cell, 1024, err);
+        check(lent && last && dev, "two host-VMM caches and one in VRAM");
+        pk.lend_vram(0);
+        bool refused = false, whole = false;
+        check(pk.back(128, shared, nullptr, refused, err), "back 128 cells");
+        check(pk.lent() == 16 * gran && pk.device_backing() == 24 * gran && shared.pool.free() == 16 * gran, "all of them fit in VRAM");
+        check(pk.on_card(last, whole) == 8 * gran && whole, "the last cache is whole in VRAM");
+        const uint64_t was = pk.layout();
+        std::vector<uint8_t> want((size_t) (8 * gran)), got(want.size());
+        for (size_t i = 0; i < want.size(); ++i) want[i] = (uint8_t) (i * 7 + i / 4096);
+        for (void* p : {lent, last}) check(cudaMemcpy(p, want.data(), want.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write the cells");
+        // 320 cells: 20 granules in VRAM take 12 of the pool's 16, the first lent cache wants 12 more: the last one's go
+        check(pk.back(320, shared, nullptr, refused, err) && !refused, "back 320 cells");
+        check(pk.on_card(lent, whole) == 20 * gran && whole, "the first lent cache stays whole in VRAM");
+        check(pk.on_card(last, whole) == 0 && !whole && pk.layout() != was, "the last cache moved to host pages");
+        check(pk.device_backing() + shared.pool.free() == 40 * gran && pk.backing() == 60 * gran, "the pool counts what is in VRAM");
+        for (void* p : {lent, last}) {
+            check(cudaMemcpy(got.data(), p, 8 * gran, cudaMemcpyDefault) == cudaSuccess && got == want, "the cells keep their bytes");
+            check(cudaMemcpy(got.data(), static_cast<uint8_t*>(p) + 8 * gran, 8 * gran, cudaMemcpyDefault) == cudaSuccess &&
+                      std::all_of(got.begin(), got.end(), [](uint8_t b) { return b == 0; }), "new cells are zero");
+        }
+        // the cache in VRAM may take the whole pool: nothing stays lent
+        check(pk.back(640, shared, nullptr, refused, err) && pk.lent() == 0 && shared.pool.free() == 0, "the VRAM cache takes the pool");
+        check(cudaMemcpy(got.data(), lent, 8 * gran, cudaMemcpyDefault) == cudaSuccess && got == want, "the cells moved again keep theirs");
+        check(!pk.back(656, shared, nullptr, refused, err) && refused && pk.backed() == 640, "past the pool a growth is refused");
+        pk.trim(16, shared);
+        check(pk.device_backing() <= 4 * gran && pk.device_backing() + shared.pool.free() == 40 * gran, "a trim gives the VRAM back");
+        pk.trim(0, shared);
+        check(pk.back(16, shared, nullptr, refused, err) && pk.lent() == 2 * gran, "a new conversation starts in VRAM");
+        pk.trim(0, shared);
+        check(pk.backing() == 0 && shared.pool.free() == 40 * gran, "trim(0) gives everything back");
     }
     {   // ElasticArray::reclaimable(keep) matches what trim(keep) actually releases
         ElasticArray e;
