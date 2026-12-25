@@ -643,7 +643,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
         const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
         const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
-        if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra + kAutoUncounted, conv, free_b)) {
+        if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra + auto_uncounted(req), conv, free_b)) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;
             vision_extra = vision_room(pack_, req.vision, has_drafter(), want);
@@ -680,7 +680,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     std::string mix_err;
     assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, free_b, one_conv,
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
-                           host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
+                           host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err, !req.vram_reserve_given);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
     const char* fmt = pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
@@ -886,7 +886,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
-                                      pl.reserve + kAutoUncounted, pl.conv, free_b);
+                                      pl.reserve + auto_uncounted(req), pl.conv, free_b);
         if (kv_host_vmm) {
             c.reserve = pl.reserve - vision_room(pack, req.vision, drafter) + vision_room(pack, req.vision, drafter, want);
             c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, true);
@@ -921,7 +921,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t room = kv_host_vmm ? vision_room(pack, req.vision, drafter, want) : 0;   // in c.reserve
         spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need,
                                           least_spare(c.reserve - room, req.vision, room), req.kv_floor, kv_host_vmm, kv_auto,
-                                          host_layer, shape, shapes, extra, p.why);
+                                          host_layer, shape, shapes, extra, p.why, !req.vram_reserve_given);
         c.kv = req.kv_floor != 0 ? shape.plan.bytes(req.kv_floor) : 0;
         c.kv_full = std::max(c.kv_full + shape.plan.conv(want) - base, c.kv);   // with the global layers that stay in VRAM
     }

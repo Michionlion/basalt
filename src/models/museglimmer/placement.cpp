@@ -282,7 +282,7 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
                            uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, uint64_t spare, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
                            core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
-                           uint64_t& floor_extra, std::string& err) {
+                           uint64_t& floor_extra, std::string& err, bool keep_margin) {
     const Geometry& g = pack.geo;
     host_vmm_layer.assign((size_t) g.n_layers, 0);
     const uint64_t base_conv = floor_shape.plan.conv(want);
@@ -306,8 +306,8 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
     if (kv_host_vmm_auto) {
         // The card's spare is already in one_conv. 256 MiB more are for what the start does not count (the slots' window
         // graphs, page rounding), or the prefetch's room where that is larger. That holds for one running slot: the pool of
-        // several can grow into it, and the prompt path then reads the host cells directly.
-        const uint64_t margin = std::max<uint64_t>(256ull << 20, prefetch);
+        // several can grow into it, and the prompt path then reads the host cells directly. A reserve the user gave replaces it.
+        const uint64_t margin = keep_margin ? std::max<uint64_t>(256ull << 20, prefetch) : 0;
         const uint64_t budget = free_b > one_conv + margin ? free_b - one_conv - margin : 0;
         const uint64_t sess = (uint64_t) std::max(n_sess, 1);
         for (int k = 1; k <= total_globals; ++k) {
