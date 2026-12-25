@@ -358,7 +358,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // During an external loan the other program can already be using the reserve. Stage one layer at a time
     // and pay for the whole prompt from the remaining copies, counting only segments closed for this prompt.
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
-    banks_ = boundary_ >= 0 ? 1 : 2;
+    banks_ = boundary_ >= 0 ? 1 : kStageLayers;
     uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&] {
         const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
