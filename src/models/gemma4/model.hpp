@@ -1,6 +1,6 @@
 // src/models/gemma4/model.hpp - a loaded Gemma 4 pack: every weight on the main card (the projections FP8 E4M3 with a
 // scale per matrix, or the MLP's NVFP4 planes, the experts of a layer in one run of NVFP4 blobs, the head FP8 rows with a
-// scale per row), the token embedding in mapped host memory.
+// scale per row), the token embedding on the card for 12B and normally in mapped host memory otherwise.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
@@ -22,7 +22,7 @@ namespace basalt::models::gemma4 {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 512;
 
 /// A projection [rows][K]: FP8 E4M3 codes, or NVFP4 planes (kernels/nvfp4_planes.hpp), and its device FP32 scale (per
 /// matrix, or per row for the FP8 head).
@@ -92,7 +92,7 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
+    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], device or mapped host memory
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm

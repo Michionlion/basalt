@@ -1,5 +1,5 @@
-// src/models/gemma4/model.cpp - loads a Gemma 4 pack: the dense weights to the main card, the embedding to mapped host
-// memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
+// src/models/gemma4/model.cpp - loads the dense weights and token embedding, sizes the context from what they leave,
+// then sends the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/gemma4/model.hpp"
 
@@ -46,6 +46,11 @@ constexpr uint64_t kSessionFixed = 96 * kMiB;
 constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   // the default reserve
 // with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
+
+// Keep the complete 12B text model resident, including the original BF16 token table.
+bool device_embedding(const Geometry& g) {
+    return !g.moe() && g.n_layers == 48 && g.n_embd == 3840;
+}
 
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
@@ -331,8 +336,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
-    // e.g. under WSL2's ~1 GiB pinned budget)
+    // The card gathers BF16 rows directly from the table.
     {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
@@ -340,12 +344,19 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
-                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
-            return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
+        if (device_embedding(g)) {
+            it.dev = device_buf(t->bytes);
+            if (!it.dev) return fail("out of device memory loading token_embd.weight");
+            it.device = device_;
+            embd_dev_ = static_cast<uint16_t*>(it.dev);
+        } else {
+            core::MappedTable embd;
+            if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
+                                            [&](uint64_t b) { return device_buf(b); }, embd, err))
+                return fail(err);
+            embd_host_ = static_cast<uint16_t*>(embd.host);
+            embd_dev_ = static_cast<uint16_t*>(embd.dev);
+        }
         reads.add(it);
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
@@ -671,10 +682,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.role = "main";
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
-    // every tensor of the text stack goes to the card one allocation each; the embedding to mapped host memory, the
-    // assistant drafter's only when it drafts
+    // Count the embedding in its load tier and the assistant only when it drafts.
     for (const auto& [name, t] : pack.tensors) {
-        if (name == "token_embd.weight") {
+        if (name == "token_embd.weight" && !device_embedding(g)) {
             p.host.pinned += t.bytes;
             continue;
         }
