@@ -134,7 +134,7 @@ def add(plan, dck) -> None:
 
 def fc_slices(plan, dck, H, n):
     """fc ([H][n H] NVFP4) as n [H][H] NVFP4_PLANES matrices, slice j the columns j H .. (j + 1) H."""
-    import checkpoint_museglimmer as M
+    import checkpoint_matrices as M
     K = H * n
     dck.need("fc.weight", "U8", [H, K // 2])
     dck.need("fc.weight_scale", "F8_E4M3", [H, K // 16])

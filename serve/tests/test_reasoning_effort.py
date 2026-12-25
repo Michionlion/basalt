@@ -20,6 +20,7 @@ from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
+from serve.models.dory2 import Dory2
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
@@ -136,6 +137,7 @@ def dialect_services(effort=None):
     return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
         ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
         ("ernie55", Ernie55(), ""), ("mistral5", Mistral5(), ""),
+        ("dory2", Dory2(), fixture("dory2_chat_template.jinja")),
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")), ("hy41flash", Hy4Flash(), hy41_template()),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
@@ -226,6 +228,12 @@ class EffortTiers(unittest.TestCase):
         self.assertEqual(svc.effort_caps(), {"reasoning_effort_levels": [], "reasoning_effort_rejected": []})
 
     def test_derived_values_by_dialect(self):
+        dory = tier_service(Dory2(), fixture("dory2_chat_template.jinja"))
+        self.assertEqual(dory.supported_efforts(), ["high", "medium", "none"])
+        self.assertEqual(dory.default_effort(), "high")
+        self.assertTrue(rendered(dory, None).endswith("<think>\n"))
+        self.assertIn("{reasoning effort: efficient}", rendered(dory, "medium"))
+        self.assertFalse(dory.template_args({"preserve_reasoning": True})["truncate_history_thinking"])
         qwen4 = tier_service(Qwen4())
         self.assertEqual(qwen4.supported_efforts(), ["xhigh", "high", "low", "none"])   # medium runs as its high
         self.assertEqual(qwen4.default_effort(), "high")
@@ -248,7 +256,8 @@ class EffortTiers(unittest.TestCase):
     def test_the_servers_reasoning_effort_is_the_default(self):
         for name, svc in dialect_services("low"):
             if svc.dialect.caps["supports_reasoning_effort"]:
-                self.assertEqual(svc.default_effort(), "high" if name in ("hy4flash", "hy41flash") else "low", name)   # Hy4's low is high
+                expected = {"hy4flash": "high", "hy41flash": "high", "dory2": "medium"}.get(name, "low")   # Hy4's low is high
+                self.assertEqual(svc.default_effort(), expected, name)
         for name, svc in dialect_services("none"):
             if svc.dialect.caps["supports_reasoning_effort"]:
                 if name in ("mistral5", "museglimmer"):                 # always thinks: `none` asks for `low`

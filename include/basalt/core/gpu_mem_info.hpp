@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 
 namespace basalt::core {
@@ -108,6 +109,19 @@ inline void carveout_integrated_memory(size_t runtime_free, size_t runtime_total
     out_free = (size_t) bound;
 }
 
+/// Bytes a plan may count beyond WDDM's reported budget: BASALT_WDDM_EXTRA_MIB, 0 (off) by default, at most 1024.
+///
+/// The runtime's reading withholds a fallback reserve that allocations can still take on an otherwise idle card. How
+/// much depends on the machine, so this is opt-in and NVML's free memory stays the upper bound.
+inline size_t wddm_extra_bytes() {
+    static const size_t extra = [] {
+        const char* v = std::getenv("BASALT_WDDM_EXTRA_MIB");
+        const long mib = v ? std::strtol(v, nullptr, 10) : 0;
+        return (size_t) std::clamp(mib, 0L, 1024L) << 20;
+    }();
+    return extra;
+}
+
 /// cudaMemGetInfo, with an integrated GPU's free memory bounded against host availability.
 ///
 /// A discrete card whose driver pages device memory out to system memory reports a per-process runtime budget rather
@@ -126,8 +140,9 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
             size_t nvml_free = 0, nvml_total = 0;
             if (nvml_device_memory(nvml_free, nvml_total)) {
                 // WDDM's per-process budget is the runtime reading; NVML reports the card's free memory and can be
-                // larger than what this process may still allocate.  Never plan above either figure.
-                *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
+                // larger than what this process may still allocate.  Never plan above either figure, except for the
+                // extra the user asked for (wddm_extra_bytes).
+                *free_bytes = std::min({*free_bytes + wddm_extra_bytes(), nvml_free, *total_bytes});
             }
         }
         return e;
