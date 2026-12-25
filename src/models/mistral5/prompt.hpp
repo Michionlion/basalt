@@ -62,7 +62,8 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
-    static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
+    static constexpr int kStageLayers = 1;    // layers staged at once: one buffer, filled again once its layer has read it
+    static constexpr int kHomeChunk = 1024;   // the chunk held beside the tier and elastic KV: a small card keeps more homes
     static constexpr int kMinChunk = 512;
 
     explicit PromptPath(Mistral5Model& m);
@@ -182,7 +183,7 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
-    int banks_ = 2;
+    int banks_ = kStageLayers;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows

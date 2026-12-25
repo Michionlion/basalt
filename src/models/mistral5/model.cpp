@@ -99,7 +99,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     }
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
-        core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
+        core::policy::staging_possible(free_b, one_each, PromptPath::kStageLayers * z.slot, g.n_expert))
         z.prompt_room = PromptPath::reserve_bytes(g, context);
     return z;
 }
@@ -107,9 +107,9 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
 core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     core::ExpertTier::Reserve res;
     res.copies = sizing.need - sizing.lendable;
-    // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
+    // Prompt buffers for at least a kHomeChunk chunk and staging for kStageLayers layers' copies of off-card experts.
     res.homes = sizing.need + sizing.prompt_room;
-    res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
+    res.per_off = sizing.prompt_room ? PromptPath::kStageLayers * sizing.slot : 0;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
     res.beside_homes = res.homes - kModuleRoom;
@@ -743,7 +743,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
-    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
+    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against kStageLayers).
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
         int max_off = 0;
@@ -754,7 +754,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
+        prompt_reserve_bytes_ += PromptPath::kStageLayers * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
