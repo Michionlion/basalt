@@ -177,6 +177,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 /// auto leaves this free.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 
+/// What `--kv-resident auto` leaves free past the card's reserve: nothing where --vram-reserve-mib was given, which is then
+/// the whole margin (it must cover kAutoUncounted; the prompt path reads host cells directly where its planes do not fit).
+inline uint64_t auto_uncounted(const model::LoadRequest& req) { return req.vram_reserve_given ? 0 : kAutoUncounted; }
+
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
 /// pool: one conversation of the whole context must fit (its window graphs counted), and the KV floor asked for.
@@ -187,12 +191,13 @@ bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t wo
 /// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
 /// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
 /// `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout. `err`: why the start refuses, for plan() and for
-/// --gpu-plan alike; empty: it does not. `spare`: least_spare, part of `one_conv`.
+/// --gpu-plan alike; empty: it does not. `spare`: least_spare, part of `one_conv`. `keep_margin`: false where the reserve
+/// was given (auto_uncounted).
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
                            uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, uint64_t spare, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
                            core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
-                           uint64_t& floor_extra, std::string& err);
+                           uint64_t& floor_extra, std::string& err, bool keep_margin = true);
 
 class PromptPath;
 struct DraftWeights;

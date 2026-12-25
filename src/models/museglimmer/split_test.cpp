@@ -785,11 +785,11 @@ int main() {
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
-        const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare) {
+        const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare, bool keep_margin = true) {
             basalt::core::KvFloorShape lone = kv_floor_shape(mp, kv, ctx, 1, true, rows, gran, 0, -1, true, true);
             std::vector<basalt::core::KvFloorShape> lones = {lone};
             const int n = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, 1, free_bytes, one_conv, spare, 0, true, true, map, lone,
-                                                 lones, extra, err);
+                                                 lones, extra, err, keep_margin);
             int in_host = 0;
             for (const uint8_t h : map) in_host += h;
             return err.empty() && in_host == globals - n ? n : -1;
@@ -801,6 +801,8 @@ int main() {
             const uint64_t edge8 = one_conv + std::max<uint64_t>(margin, 256 * kMiB) + delta8;
             check(lone_kept(edge8, spare) == 8 && lone_kept(edge8 - 1, spare) == 7, "a spilling auto leaves the prefetch planes' room and no more");
         }
+        check(lone_kept(one_conv + delta8, 0, false) == 8 && lone_kept(one_conv + delta8 - 1, 0, false) == 7,
+              "a reserve the user gave is the whole margin of a spilling auto");
         // --kv-pool full on two slots: whatever auto keeps, attach's budget (every slot's cells and window graphs) takes it.
         bool floors_ok = true;
         const uint64_t host2 = kv_floor_shape(mp, kv, ctx, 2, true, rows, gran, 0, -1, true, true).plan.conv(ctx);
