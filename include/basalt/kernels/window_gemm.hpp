@@ -25,6 +25,7 @@ enum class Format {
     Bf16,    // [rows][K]
     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
              // rounds to bf16
+    Mxfp8,   // E4M3 codes [rows][K], then UE8M0 scales [rows][K / 32]
 };
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
@@ -54,7 +55,7 @@ struct Matrix {
     const float* scale = nullptr;
     float* y = nullptr;
     int64_t ld_y = 0;
-    const uint8_t* scales = nullptr;   // NVFP4, Q8: the scale plane when `rows` are the first rows of a larger matrix (null: after
+    const uint8_t* scales = nullptr;   // NVFP4, Q8, MXFP8: scale plane when `rows` are the first rows of a larger matrix (null: after
                                        // the codes of these rows)
     uint16_t* y16 = nullptr;           // AddBf16: the BF16 rows added into (y unused)
     const float* row_scales = nullptr; // F8: row r's scale row_scales[r] in place of `scale`

@@ -199,7 +199,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
+from convert_sources import checkpoint_model_type, from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
 
@@ -579,14 +579,6 @@ def warn_unofficial():
     print(msg, file=sys.stderr, flush=True)
 
 
-def checkpoint_model_type(d: Path) -> str | None:
-    """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
-    cfg = d / "config.json"
-    if not cfg.is_file():
-        return None
-    return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
@@ -596,7 +588,7 @@ def main():
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: checkpoint directory (with --dfly --into: BF16 drafter config)")
-    ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+    ap.add_argument("--verify", metavar="PACK.basalt", help="check PACK against its source --gguf or --checkpoint")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
@@ -804,13 +796,16 @@ def main():
         ap.error("--dmtp takes --into and --undo-dir")
     if a.dfly and (not a.gguf or a.verify or a.checkpoint):
         ap.error("--dfly takes --into and --undo-dir, or a Hy4 BF16 GGUF")
-    if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
+    if a.verify and a.checkpoint and not a.gguf:
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
             ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse "
                      "Glimmer pack)")
         try:
-            if glimmer:
+            if checkpoint_model_type(Path(a.checkpoint)) == "dory2":
+                import checkpoint_dory2 as Dory
+                ok = Dory.verify(a, fingerprint)
+            elif glimmer:
                 import verify_museglimmer
                 ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, a.vision_from)
             else:
@@ -895,6 +890,11 @@ def main():
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "dory2":
+            if a.head or a.dflash2 or a.drafter or a.trunk:
+                ap.error("a Dory2 --checkpoint takes only --out, --name, --workers and --force")
+            import checkpoint_dory2 as Dory
+            return Dory.build(a, Job, fingerprint, die)
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
                 ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")

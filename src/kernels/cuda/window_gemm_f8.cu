@@ -36,11 +36,13 @@ const Kernel& bf16(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
-const Kernel& q8(int nt) {
-    constexpr int Q = (int) Format::Q8;
+template <int Q> const Kernel& scaled_byte(int nt) {
     static const Kernel k1 = make_kernel<Q, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 1, CH, ST, 2, MW>(),
                         k4 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 4>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
+
+const Kernel& q8(int nt) { return scaled_byte<(int) Format::Q8>(nt); }
+const Kernel& mxfp8(int nt) { return scaled_byte<(int) Format::Mxfp8>(nt); }
 
 }  // namespace basalt::kernels::wgemm::detail

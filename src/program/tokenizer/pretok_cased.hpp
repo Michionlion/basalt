@@ -21,6 +21,7 @@ namespace basalt::program::tokenizer {
 struct CasedSplit {
     bool contractions = true;    ///< the (?i:'s|'t|'re|'ve|'m|'ll|'d)? suffix of the letter alternatives
     bool right_digits = false;   ///< digit runs in groups of three from their end
+    bool single_digits = false;  ///< one number code point per piece
 };
 
 /// The byte offsets where the pieces of `text` end.

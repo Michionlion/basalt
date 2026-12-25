@@ -276,6 +276,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
+    if (c.fmt == Format::Mxfp8) return detail::mxfp8(nt);
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
 }
 
@@ -308,7 +309,8 @@ Plan plan_for(const Call& c, int groups = 1) {
         return p;
     }
     const int64_t R = resident(*p.k);
-    const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
+    const bool byte = c.fmt == Format::Q8 || c.fmt == Format::Mxfp8;
+    const int cb = byte ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
     if (groups > 1) {   // one group's slices: a row's sums do not depend on the rows beside it
         Plan one = plan_for(c);
@@ -499,7 +501,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     int64_t off = 0;
     for (int i = 0; i < c.n; ++i) {
         a.w[i] = c.m[i].w;
-        a.sp[i] = c.m[i].scales ? c.m[i].scales : c.m[i].w + c.m[i].rows * (c.fmt == Format::Q8 ? c.K : c.K / 2);
+        a.sp[i] = c.m[i].scales ? c.m[i].scales : c.m[i].w + c.m[i].rows * (c.fmt == Format::Q8 || c.fmt == Format::Mxfp8 ? c.K : c.K / 2);
         a.rows[i] = c.m[i].rows;
         a.scale[i] = c.m[i].scale;
         a.row_scales[i] = c.m[i].row_scales;
