@@ -283,6 +283,11 @@ bool Session::init(std::string& err) {
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
+    if (alone() && !m_.cut().split() && m_.kv_host_vmm() && m_.flags().kv_host_vmm_auto && m_.flags().kv_floor == 0) {
+        // the room the pool keeps for the VRAM layers' later positions holds the host-VMM layers' cells until they need it
+        pooled_[0].lend_vram(m_.pool_spare(0));
+        on_card_.assign((size_t) g_.n_layers, OnCard{});
+    }
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
@@ -328,6 +333,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
+    if (!on_card_.empty()) sh_->prompt.set_on_card(&on_card_);
     return !m_.cut().split() || split_init(err);
 }
 

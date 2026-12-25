@@ -58,6 +58,8 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullpt
 /// Backs `[va, va + bytes)` with a new physical host NUMA allocation readable and writable by CPU and current GPU.
 /// Returns the handle (0 on failure).
 unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
+/// Gives the current device and the CPU access to a `map_host` allocation mapped again (map_only) at `va`.
+bool set_host_access(uint8_t* va, uint64_t bytes);
 /// Unmaps what `map` or `map_host` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// A physical allocation of `bytes` on the current device, mapped nowhere yet (0 on failure): one backing that

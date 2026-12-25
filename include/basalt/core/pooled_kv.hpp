@@ -79,6 +79,17 @@ public:
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
     /// first back(), given back by trim(0). Its fixed address (null with `err`).
     void* add_fixed(uint64_t bytes, std::string& err);
+    /// Lends the host-VMM caches the room of the pool that the other caches have not grown into: their first positions are
+    /// backed from VRAM (counted in the pool, `keep_free` device bytes left free) while there is any, and move to host
+    /// pages at the same addresses, the last cache first, when a cache in VRAM or an earlier lent one needs the room.
+    void lend_vram(uint64_t keep_free) { lend_ = true, lend_keep_ = keep_free; }
+    /// The device bytes lent now.
+    uint64_t lent() const;
+    /// The bytes from its start that the cache at address `base` has in VRAM, and whether that is all it has backed.
+    uint64_t on_card(const void* base, bool& whole) const;
+    /// Changes whenever a lent cache's pages move or go, or its first host page comes: what was captured over which cells
+    /// are in VRAM is then out of date.
+    uint64_t layout() const { return layout_; }
     /// The first `positions` positions of every cache backed from `shared` (new pages zeroed on `stream`), each map leaving
     /// `keep_free` device bytes free. False with nothing counted when the pool is short (`refused`) or a map failed (`err`).
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
@@ -88,7 +99,7 @@ public:
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now (host-VMM arrays included).
     uint64_t backing() const;
-    /// The device VRAM bytes the caches map now (excluding host-VMM arrays).
+    /// The device VRAM bytes the caches map now (of a host-VMM array what is lent to it).
     uint64_t device_backing() const;
     /// ... of them the per-position caches (the fixed regions left out).
     uint64_t cell_backing() const;
@@ -118,10 +129,13 @@ public:
     bool out_of_memory() const;
 
 private:
+    bool grow_lent(size_t i, uint64_t want, SharedKvPool& shared, void* stream, uint64_t keep_free, std::string& err);
+    void take_back(uint64_t bytes, size_t from, SharedKvPool& shared, void* stream);
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
-    uint64_t unmapped_ = 0;
+    uint64_t unmapped_ = 0, lend_keep_ = 0, layout_ = 0;
+    bool lend_ = false;
 };
 
 }  // namespace basalt::core

@@ -131,6 +131,13 @@ model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv,
     return save_global(kv, positions, &reuse, reused_bytes);
 }
 
+// core::cells_copy of a cache whose first `card` bytes are in VRAM and the rest in host pages: no copy crosses the two.
+static bool cells_moved(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, uint64_t card, bool to_host) {
+    const size_t k = at < card ? std::min(n, (size_t) card - at) : 0;
+    return (k == 0 || core::cells_copy(host, dev, at, k, row, cs, to_host)) &&
+           (k == n || core::cells_copy(host + k, dev, at + k, n - k, row, cs, to_host));
+}
+
 model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     if (reused_bytes) *reused_bytes = 0;
@@ -162,15 +169,16 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
         k.head_dim = s.hd;
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
-        const auto down = [&](const void* dev, core::ConversationBuffer& to) {
+        const auto down = [&](const void* dev, core::ConversationBuffer& to, uint64_t card) {
             return to.visit(skip, to.size() - skip, [&](uint8_t* p, size_t n, size_t at) {
-                return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
+                return cells_moved(p, (uint8_t*) dev, at, n, row, cs, card, true);
             });
         };
         k.k.resize_for_overwrite(run, nullptr, skip != 0);
         k.v.resize_for_overwrite(run, nullptr, skip != 0);
         const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
-        if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
+        const OnCard lent = on_card_.empty() ? OnCard{} : on_card_[(size_t) l];
+        if (!down(caches_[(size_t) l].k, k.k, lent.k) || !down(caches_[(size_t) l].v, k.v, lent.v))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         ++i;
     }
@@ -197,13 +205,14 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
-        const auto up = [&](void* dev, const core::ConversationBuffer& from) {
+        const auto up = [&](void* dev, const core::ConversationBuffer& from, uint64_t card) {
             return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
-                return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
+                return cells_moved(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, card, false);
             });
         };
         const core::OnDevice on(m_.device_of(m_.card_of(l)));
-        if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
+        const OnCard lent = on_card_.empty() ? OnCard{} : on_card_[(size_t) l];
+        if (!up(caches_[(size_t) l].k, kv[i].k, lent.k) || !up(caches_[(size_t) l].v, kv[i].v, lent.v))
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
@@ -220,10 +229,33 @@ model::Result Session::kv_back(int64_t positions) {
         bool refused = false;
         std::string err;
         const core::OnDevice on(m_.device_of(c));
-        if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err))
+        if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err)) {
+            note_on_card();
             return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
+        }
     }
+    note_on_card();
     return {};
+}
+
+// After the pool moved: where the lent layers' cells are now. A window graph holds copies split where its layers' VRAM
+// ended and layers read in place, so one captured over another layout is dropped.
+void Session::note_on_card() {
+    if (on_card_.empty()) return;
+    const core::PooledKv& pooled = pooled_[0];
+    if (pooled.layout() != on_card_layout_) {
+        cudaStreamSynchronize(stream_);
+        clear_graphs();
+        on_card_layout_ = pooled.layout();
+    }
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (!m_.layer_host_vmm(l)) continue;
+        bool k = false, v = false;
+        OnCard& c = on_card_[(size_t) l];
+        c.k = pooled.on_card(caches_[(size_t) l].k, k);
+        c.v = pooled.on_card(caches_[(size_t) l].v, v);
+        c.whole = k && v;
+    }
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
@@ -249,6 +281,7 @@ void Session::kv_trim(int64_t positions) {
         const core::OnDevice on(m_.device_of(c));
         pooled_[(size_t) c].trim(positions, m_.kv_pool(c));
     }
+    note_on_card();
 }
 
 std::string Session::kv_pool_line() const {
@@ -284,7 +317,7 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
         const core::SharedKvPool& shared = m_.kv_pool(c);
         const core::PooledKv& pk = pooled_[(size_t) c];
         const std::lock_guard<std::mutex> lk(shared.mu);
-        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()});
+        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free() + pk.lent(), other->pooled_[(size_t) c].pool_held()});
     }
     return core::kv_pool_fits_after(cards.data(), cards.size());
 }

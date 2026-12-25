@@ -184,7 +184,7 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
 void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, KvType kv_type, KvSegs& kv, const int32_t* pos,
                      int rows, const int32_t* tree, const model::BatchView* view, int64_t dma_prefix,
-                     int buf, StageHostMode mode, bool update_kv, cudaStream_t st) {
+                     int buf, StageHostMode mode, bool update_kv, cudaStream_t st, OnCard card = {}) {
     const int64_t cb = (int64_t) kv_cell_bytes(kv_type, s.n_kv, s.hd);
     void* base_k = x.kv_alias_prompt
         ? (x.prompt.stage_k() ? static_cast<uint8_t*>(x.prompt.stage_k()) + (buf ? x.kv_alias_stride : 0) : nullptr)
@@ -196,13 +196,13 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
     const int64_t cap_cells = (int64_t) (x.kv_cap_bytes / (uint64_t) cb);
     if (cap_cells <= 0) return;
     const auto copy_one = [&](const void* k_src, const void* v_src, void* k_dst, void* v_dst, const int32_t* p_ptr,
-                              int seg_rows, int64_t seg_cap, int64_t seg_prefix) {
+                              int seg_rows, int64_t seg_cap, int64_t seg_prefix, OnCard in_vram = {}) {
         const int64_t p_cells = std::min(seg_prefix, seg_cap);
         if (mode == StageHostMode::Prefix) {
             if (p_cells > 0) {
                 const size_t bytes = (size_t) p_cells * (size_t) cb;
-                cudaMemcpyAsync(k_dst, k_src, bytes, cudaMemcpyDefault, st);
-                cudaMemcpyAsync(v_dst, v_src, bytes, cudaMemcpyDefault, st);
+                copy_cells(k_dst, k_src, 0, bytes, in_vram.k, st);
+                copy_cells(v_dst, v_src, 0, bytes, in_vram.v, st);
             }
             return;
         }
@@ -221,7 +221,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         stage_host_kv(sk, st);
     };
     if (kv.at.n == 0) {
-        copy_one(kv.c[0].k, kv.c[0].v, base_k, base_v, pos, rows, std::min(cap_cells, m.context()), dma_prefix);
+        copy_one(kv.c[0].k, kv.c[0].v, base_k, base_v, pos, rows, std::min(cap_cells, m.context()), dma_prefix, card);
         if (update_kv) {
             kv.c[0].k = base_k;
             kv.c[0].v = base_v;
@@ -259,9 +259,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
-            if (m_.layer_host_vmm(k)) return k;
+            if (staged(k)) return k;
         return l1;
     };
+    const auto on_card = [&](int k) { return on_card_.empty() ? OnCard{} : on_card_[(size_t) k]; };
     int g_idx = 0;
     if (async_stage) {
         const int first_g = next_global(l0);
@@ -271,7 +272,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             cudaStreamWaitEvent(x.kv_copy, x.kv_copy_ready[0], 0);
             KvSegs gk = kv_segs(first_g);
             stage_global_kv(x, m_, m_.layer(first_g).sh, m_.layer_kv_type(first_g), gk, pos, rows, tree_pos, view_,
-                            dma_prefix, 0, StageHostMode::Prefix, false, x.kv_copy);
+                            dma_prefix, 0, StageHostMode::Prefix, false, x.kv_copy, on_card(first_g));
             cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
         }
     }
@@ -291,10 +292,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.kv = kv_segs(l);
         p.tree = tree_pos;
         const bool paired = share && heads_->mirror[(size_t) l].k;
-        p.warm_keys = paired || (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
+        p.warm_keys = paired || (staged(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
-        if (m_.layer_host_vmm(l) && s.window == 0) {
+        if (staged(l) && s.window == 0) {
             if (async_stage) {
                 used_buf = g_idx & 1;
                 cudaStreamWaitEvent(st, x.kv_copy_done[used_buf], 0);
@@ -306,7 +307,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
                     cudaStreamWaitEvent(x.kv_copy, x.kv_copy_ready[nb], 0);
                     KvSegs nk = kv_segs(ng);
                     stage_global_kv(x, m_, m_.layer(ng).sh, m_.layer_kv_type(ng), nk, pos, rows, tree_pos, view_,
-                                    dma_prefix, nb, StageHostMode::Prefix, false, x.kv_copy);
+                                    dma_prefix, nb, StageHostMode::Prefix, false, x.kv_copy, on_card(ng));
                     cudaEventRecord(x.kv_copy_done[nb], x.kv_copy);
                 }
                 ++g_idx;

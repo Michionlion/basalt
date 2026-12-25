@@ -185,17 +185,100 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     // the first extent decides where the array's pages come from until it holds none again: its extents are all the
     // reservoir's one-granule pages or all its own mappings
     if (extents_.empty()) reservoir_ = !host_vmm_ && reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
-    return ensure_extents(n, keep_free, err, stream, reservoir_);
+    return ensure_extents(n, keep_free, err, stream, reservoir_, host_vmm_);
 }
 
-bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res) {
+bool ElasticArray::ensure_on_device(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream) {
+    out_of_memory_ = false;
+    if (unusable_ || !host_vmm_ || device_end_ != backed_ || bytes > reserved_) {
+        err = "the array takes no device pages";
+        return false;
+    }
+    const uint64_t n = growth(bytes);
+    if (n == 0) return true;
+    const OnDevice on_device(device_);
+    if (vmm::granularity() != gran_) {   // the two kinds of page share the range's offsets
+        err = "the device's pages are not the host's size";
+        return false;
+    }
+    if (!ensure_extents(n, keep_free, err, stream, nullptr, false)) return false;
+    device_end_ = backed_;
+    return true;
+}
+
+bool ElasticArray::to_host(uint64_t keep, std::string& err, void* stream) {
+    if (unusable_) {
+        err = "the array's backing is uncertain";
+        return false;
+    }
+    size_t end = extents_.size();
+    while (end > 0 && extents_[end - 1].off >= device_end_) --end;
+    const auto past = [&](const Extent& e) { return e.off + e.bytes > keep; };
+    if (!host_vmm_ || end == 0 || !past(extents_[end - 1])) return true;
+    const OnDevice on_device(device_);
+    if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use the pages that move
+        unusable_ = true;
+        err = "cannot synchronize the device before moving pages to host memory";
+        return false;
+    }
+    uint64_t widest = 0;
+    for (size_t i = 0; i < end; ++i) widest = std::max(widest, extents_[i].bytes);
+    uint8_t* const tmp = vmm::reserve(widest, gran_);
+    if (!tmp) {
+        err = "cannot reserve a scratch range for host pages";
+        return false;
+    }
+    const auto lost = [&](const char* why) {
+        unusable_ = true;
+        err = why;
+        return false;
+    };
+    bool ok = true, scratch_free = true;
+    while (ok && end > 0 && past(extents_[end - 1])) {
+        Extent& e = extents_[end - 1];
+        const unsigned long long h = vmm::map_host(tmp, e.bytes, &out_of_memory_);
+        if (!h) {
+            err = "no host memory for the array's pages";
+            ok = false;
+            break;
+        }
+        auto page = std::make_shared<Page>(h, nullptr, device_);
+        const bool copied = cudaMemcpyAsync(tmp, base_ + e.off, (size_t) e.bytes, cudaMemcpyDefault, (cudaStream_t) stream) == cudaSuccess;
+        if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess || !vmm::unmap_only(tmp, e.bytes)) {
+            page->stranded = page;
+            scratch_free = false;
+            ok = lost("cannot retire the scratch range of a host page");
+        } else if (!copied) {
+            err = "cannot copy a page to host memory";
+            ok = false;
+        } else if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+            ok = lost("cannot unmap a device page");
+        } else {
+            e.page.reset();
+            if (!vmm::map_only(base_ + e.off, e.bytes, h)) {
+                ok = lost("cannot map a host page in a device page's place");
+            } else {
+                e.page = std::move(page);
+                device_end_ = e.off;
+                --end;
+                if (!vmm::set_host_access(base_ + e.off, e.bytes)) ok = lost("cannot set a moved page's access");
+            }
+        }
+    }
+    if (scratch_free) vmm::release_range(tmp, widest);
+    if (unusable_) release_mappings();
+    return ok;
+}
+
+bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res,
+                                  bool on_host) {
     // Cap each non-shareable VMM extent so trim() can always reclaim unused tail VRAM even after a large single-shot grow.
     constexpr uint64_t kMaxExtentBytes = 8ull << 20;
     const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
     const uint64_t chunk_cap = (res || shareable_) ? gran_ : max_chunk;
     const uint64_t pages = (n + chunk_cap - 1) / chunk_cap;
     const uint64_t free_pages = res ? res->free_pages() : 0;
-    const uint64_t fresh = host_vmm_ ? 0 : (res ? (pages > free_pages ? (pages - free_pages) * gran_ : 0) : n);
+    const uint64_t fresh = on_host ? 0 : (res ? (pages > free_pages ? (pages - free_pages) * gran_ : 0) : n);
     if (!check_keep_free(fresh, keep_free, err)) return false;
 
     const uint64_t start = backed_;
@@ -217,7 +300,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
     while (done < n) {
         const uint64_t chunk = std::min(n - done, chunk_cap);
         std::shared_ptr<Page> p;
-        if (host_vmm_) {
+        if (on_host) {
             const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
             if (!h) {
                 undo();
@@ -246,7 +329,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         extents_.push_back({start + done, chunk, std::move(p), false});
         done += chunk;
     }
-    if (bool oom = false; !host_vmm_ && !vmm::set_access(base_ + start, n, false, &oom)) {
+    if (bool oom = false; !on_host && !vmm::set_access(base_ + start, n, false, &oom)) {
         undo();
         // the device lacks the memory: the new pages are gone again, as when `create` says so, and a later grow may fit
         out_of_memory_ = oom && !unusable_;
@@ -291,6 +374,7 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
         extents_.pop_back();
     }
     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);
+    device_end_ = std::min(device_end_, backed_);
     if (extents_.empty()) reservoir_ = nullptr;
     recompute_read_only_end();
 }
@@ -317,6 +401,7 @@ void ElasticArray::release_mappings() {
         extents_ = std::move(kept);
     }
     backed_ = 0;
+    device_end_ = 0;
     read_only_end_ = 0;
     if (extents_.empty()) reservoir_ = nullptr;
 }

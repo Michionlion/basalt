@@ -34,6 +34,13 @@ public:
     /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
+    /// A host-VMM array's ensure from device memory instead, for one with no host page yet: its first bytes stay in VRAM
+    /// (device_backed) until to_host moves them. False with `err`, and nothing backed, when the device lacks the memory.
+    bool ensure_on_device(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr);
+    /// Moves the device allocations of a host-VMM array that reach past `keep` bytes to host pages, the last first, at the same
+    /// addresses with the same contents (the device is synchronised first). False with `err` when a page could not move:
+    /// those before it are still device pages.
+    bool to_host(uint64_t keep, std::string& err, void* stream = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
@@ -66,6 +73,8 @@ public:
     bool out_of_memory() const { return out_of_memory_; }
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
+    /// ... of them in device memory: all, or a host-VMM array's first bytes (ensure_on_device).
+    uint64_t device_backed() const { return host_vmm_ ? device_end_ : backed_; }
     uint64_t capacity() const { return reserved_; }
     uint64_t granule() const { return gran_; }
     uint64_t read_only_end() const { return read_only_end_; }
@@ -77,12 +86,12 @@ public:
     uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
-    /// The array is backed by host NUMA VMM rather than device VRAM.
+    /// The array is backed by host NUMA VMM rather than device VRAM (but for what ensure_on_device backed).
     bool host_vmm() const { return host_vmm_; }
 
 private:
     struct Page;
-    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
+    bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir, bool on_host);
     std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom);
     void recompute_read_only_end();
     struct Extent {
@@ -92,6 +101,7 @@ private:
     };
     uint8_t* base_ = nullptr;
     uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0, read_only_end_ = 0;
+    uint64_t device_end_ = 0;   // a host-VMM array's bytes [0, device_end_) are device pages
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
