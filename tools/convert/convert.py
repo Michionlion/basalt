@@ -894,8 +894,7 @@ def main():
             if a.head or a.dflash2 or a.drafter or a.trunk:
                 ap.error("a Dory2 --checkpoint takes only --out, --name, --workers and --force")
             import checkpoint_dory2 as Dory
-            Dory.build(a, Job, fingerprint, die)
-            return
+            return Dory.build(a, Job, fingerprint, die)
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
                 ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
