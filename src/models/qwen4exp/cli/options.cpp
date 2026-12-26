@@ -60,6 +60,11 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         basalt::log::error("basalt generate", "--resident-cpu-experts requires --mmap-experts");
         return 2;
     }
+    if (o.require_resident && o.mmap_experts && !o.resident_cpu_experts) {
+        basalt::log::error("basalt generate", "--require-resident-experts needs the resident RAM copy: drop --mmap-experts or "
+                           "add --resident-experts");
+        return 2;
+    }
     return std::nullopt;
 }
 

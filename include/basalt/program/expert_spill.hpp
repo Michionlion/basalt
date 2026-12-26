@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 #include "basalt/log.hpp"
@@ -22,6 +23,19 @@ inline void warn_spill(const ExpertSpill& s, const std::string& levers) {
     const double gib = (double) s.bytes / 1073741824.0;
     basalt::log::warn("basalt", "%lld experts on SSD (%.1f GiB) \xc2\xb7 free %.1f GiB RAM%s", (long long) s.experts, gib, gib,
                       levers.c_str());
+}
+
+/// The error of a load that keeps every expert off the SSD (--require-resident-experts). The memory to free is the
+/// experts' bytes plus a quarter GiB for what moves between two starts, rounded up to half a GiB. `kind` names the memory
+/// that is short.
+inline std::string spill_refusal(const ExpertSpill& s, const std::string& kind) {
+    constexpr uint64_t kHalf = 1ull << 29;
+    const uint64_t more = (s.bytes + kHalf / 2 + kHalf - 1) / kHalf;   // half GiBs
+    char text[320];
+    std::snprintf(text, sizeof text, "not enough memory to keep the whole model off the SSD: %lld experts (%.1f GiB) do not "
+                  "fit. Free about %.1f GiB more %s and try again, or lower --max-running (--require-resident-experts)",
+                  (long long) s.experts, (double) s.bytes / 1073741824.0, (double) more / 2.0, kind.c_str());
+    return text;
 }
 
 /// `spill_experts=N spill_total=N spill_bytes=N` for the engine's INFO line.
