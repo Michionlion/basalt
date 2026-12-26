@@ -1,6 +1,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/program/expert_spill.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -167,6 +169,26 @@ int resident_load(Context& context) {
                 err = whole_err + "; " + err;
         }
         if (o.serve && o.resident_budget == 0) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
+        if (o.require_resident) {   // the plan is final and nothing is read yet
+            basalt::program::ExpertSpill spill{0, g.n_layers * g.n_expert, 0};
+            std::vector<char> on_gpu((size_t) spill.total, 0);
+            for (const auto& [l, e] : gpu_only) on_gpu[(size_t) (l * g.n_expert + e)] = 1;
+            for (int32_t l = 0; l < g.n_layers; ++l)
+                for (int32_t e = 0; e < g.n_expert; ++e) {
+                    if (on_gpu[(size_t) (l * g.n_expert + e)] || xcache.slot_of(l, e) >= 0 ||
+                        (resident_ok && src.has_resident(l, e)) ||
+                        (context.tp != nullptr && context.tp->active && context.tp->cache.slot_of(l, e) >= 0)) continue;
+                    ++spill.experts;
+                    spill.bytes += basalt::kernels::cpu::expert_layout().blob_size(l, e);
+                }
+            if (spill.experts > 0) {
+                basalt::platform::HostMemory hm;
+                const bool commit = basalt::platform::host_available_memory(hm) && hm.commit_short();
+                fatal_start_error(basalt::program::spill_refusal(
+                    spill, commit ? "commit charge (RAM plus page file; GPU memory counts too)" : "RAM"));
+                return basalt::core::kExitSettingsRefused;   // the server answers with the reason and does not retry
+            }
+        }
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page

@@ -416,6 +416,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
+- `--require-resident-experts` (Qwen models) refuses the load instead: the error says how many experts do not fit and how
+  much more memory to free. With `lazy` on, each request gets it as a 503 and the next request tries again.
 - `--resident-budget-gib` is an upper limit. Qwen4-35B-A3B caps the page-locked copy at the room above the floor.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest

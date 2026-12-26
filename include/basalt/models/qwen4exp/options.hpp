@@ -51,6 +51,7 @@ struct Options : CommonOptions {
     uint64_t resident_headroom = 8ull << 30;
     bool resident_soft = false;
     bool resident_cpu_explicit = false;   // --resident-cpu-experts given by itself (not only implied)
+    bool require_resident = false;        ///< --require-resident-experts: no load with experts only on the SSD
     int peer_adapt_swaps = model::flag_default::peer_adapt_swaps;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;
